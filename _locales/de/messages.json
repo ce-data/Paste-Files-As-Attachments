@@ -21,5 +21,13 @@
   },
   "notificationCopyFailed": {
     "message": "Die Anhänge konnten nicht kopiert werden."
+  },
+  "statusZippingFolder": {
+    "message": "Ordner „$NAME$“ wird als ZIP gepackt…",
+    "placeholders": {
+      "name": {
+        "content": "$1"
+      }
+    }
   }
 }

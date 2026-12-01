@@ -213,6 +213,80 @@ const [resolve] = arguments;
 })().catch(e => resolve({ error: String(e) + "\n" + e.stack }));
 """
 
+OPEN_COMPOSE_AND_DROP = r"""
+const [paths, onEditor, resolve] = arguments;
+(async () => {
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+  const { MailServices } = ChromeUtils.importESModule("resource:///modules/MailServices.sys.mjs");
+  const params = Cc["@mozilla.org/messengercompose/composeparams;1"].createInstance(Ci.nsIMsgComposeParams);
+  params.type = Ci.nsIMsgCompType.New;
+  params.format = Ci.nsIMsgCompFormat.HTML;
+  params.composeFields = Cc["@mozilla.org/messengercompose/composefields;1"].createInstance(Ci.nsIMsgCompFields);
+  const before = new Set([...Services.wm.getEnumerator("msgcompose")]);
+  params.identity = MailServices.accounts.allIdentities[0] || null;
+  MailServices.compose.OpenComposeWindowWithParams(null, params);
+  let win;
+  for (let i = 0; i < 200 && !win; i++) {
+    await sleep(100);
+    win = [...Services.wm.getEnumerator("msgcompose")].find(w => !before.has(w) && w.gMsgCompose && w.gMsgCompose.editor);
+  }
+  if (!win) { resolve({ error: "no compose window" }); return; }
+  await sleep(3000);
+  win.focus();
+  const editor = win.document.getElementById("messageEditor");
+  const target = onEditor ? editor.contentDocument.body : win.document.getElementById("messageArea");
+  const view = onEditor ? editor.contentWindow : win;
+  const files = paths.map(path => {
+    const file = Cc["@mozilla.org/file/local;1"].createInstance(Ci.nsIFile);
+    file.initWithPath(path);
+    return file;
+  });
+  const dt = new win.DataTransfer();
+  dt.mozSetDataAt("application/x-moz-file", files[0], 0);
+  // A script-created data transfer takes one item only, so several items are
+  // presented through a stand-in with the members used by the drop handlers.
+  const multi = {
+    mozItemCount: files.length,
+    mozTypesAt() { const t = ["application/x-moz-file"]; t.contains = v => t.includes(v); return t; },
+    mozGetDataAt(flavor, i) { return flavor == "application/x-moz-file" ? files[i] : null; },
+    types: ["application/x-moz-file", "Files"],
+    files: [],
+    dropEffect: "none",
+  };
+  const statusTexts = [];
+  const statusNode = win.document.getElementById("statusText");
+  new win.MutationObserver(() => {
+    const meter = win.document.getElementById("compose-progressmeter");
+    statusTexts.push(statusNode.textContent + (meter.hidden ? "" : " [progress]"));
+  }).observe(statusNode, { childList: true, characterData: true, subtree: true });
+  const dragService = Cc["@mozilla.org/widget/dragservice;1"].getService(Ci.nsIDragService);
+  dragService.startDragSessionForTests(win, Ci.nsIDragService.DRAGDROP_ACTION_COPY);
+  const fire = type => {
+    const event = new view.DragEvent(type, { bubbles: true, cancelable: true, composed: true, view, dataTransfer: dt });
+    if (files.length > 1) { Object.defineProperty(event, "dataTransfer", { get: () => multi }); }
+    return !target.dispatchEvent(event);
+  };
+  const accepted = { dragenter: fire("dragenter"), dragover: fire("dragover") };
+  await sleep(300);
+  // A drop is only delivered if the dragover has been accepted.
+  if (accepted.dragover) { fire("drop"); }
+  try { dragService.getCurrentSession(win).endDragSession(true); } catch (ex) { accepted.endError = String(ex); }
+  const bucket = win.document.getElementById("attachmentBucket");
+  let last = -1, stable = 0;
+  for (let i = 0; i < 100 && stable < 10; i++) {
+    await sleep(200);
+    if (bucket.itemCount == last) { stable++; } else { stable = 0; last = bucket.itemCount; }
+  }
+  const names = [...bucket.itemChildren].map(item => item.attachment.name + ":" + item.attachment.size);
+  const body = editor.contentDocument.body.textContent;
+  const overlay = win.document.getElementById("dropAttachmentOverlay").className;
+  win.gMsgCompose.bodyModified = false;
+  win.gContentChanged = false;
+  win.close();
+  resolve({ accepted, names, body, overlay, statusTexts });
+})().catch(e => resolve({ error: String(e) + "\n" + e.stack }));
+"""
+
 SHOW_MESSAGE_AND_COPY = r"""
 const [subject, resolve] = arguments;
 (async () => {
@@ -355,6 +429,15 @@ def main():
         results["folder_zip_entries"] = zip_entries(os.path.join(tempfile.gettempdir(), "paste-files-as-attachments", "archives"))
         ps("Set-Clipboard -LiteralPath '" + os.path.join(files_dir, "empty folder") + "'")
         results["empty_folder_paste"] = m.run(OPEN_COMPOSE_AND_PASTE)
+
+        # Test 1c: drag and drop of folders (and files) onto the compose window.
+        folder = os.path.join(files_dir, "a folder")
+        results["drop_folder"] = m.run(OPEN_COMPOSE_AND_DROP, [[folder], False])
+        results["drop_folder_zip_entries"] = zip_entries(os.path.join(tempfile.gettempdir(), "paste-files-as-attachments", "archives"))
+        results["drop_folder_on_editor"] = m.run(OPEN_COMPOSE_AND_DROP, [[folder], True])
+        results["drop_files_and_folder"] = m.run(OPEN_COMPOSE_AND_DROP, [clip_files[:2] + [folder], False])
+        results["drop_empty_folder"] = m.run(OPEN_COMPOSE_AND_DROP, [[os.path.join(files_dir, "empty folder")], False])
+        results["drop_files_only"] = m.run(OPEN_COMPOSE_AND_DROP, [clip_files[:2], False])
 
         # Test 2: a single file.
         ps("Set-Clipboard -LiteralPath '" + clip_files[0] + "'")

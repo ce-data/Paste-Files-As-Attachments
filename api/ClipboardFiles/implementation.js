@@ -10,6 +10,9 @@
 var { AppConstants } = ChromeUtils.importESModule(
   "resource://gre/modules/AppConstants.sys.mjs"
 );
+var { ExtensionSupport } = ChromeUtils.importESModule(
+  "resource:///modules/ExtensionSupport.sys.mjs"
+);
 
 try {
   Cu.importGlobalProperties(["File", "IOUtils", "PathUtils"]);
@@ -31,6 +34,71 @@ const TEMP_CLIPBOARD_FOLDER_NAME = "clipboard";
 const TEMP_ARCHIVE_FOLDER_NAME = "archives";
 // PR_RDWR | PR_CREATE_FILE | PR_TRUNCATE
 const ZIP_OPEN_FLAGS = 0x04 | 0x08 | 0x20;
+const COMPOSE_WINDOW_URL =
+  "chrome://messenger/content/messengercompose/messengercompose.xhtml";
+const FILE_FLAVOR = "application/x-moz-file";
+// Compose windows with the drop listeners installed, and their listeners.
+const composeWindowListeners = new Map();
+// Number of running archive operations per compose window.
+const busyWindows = new Map();
+// Set on startup, used to look up localized texts.
+let gExtension = null;
+
+// Packing a large folder takes a while: show a text and an indeterminate
+// progress bar in the status bar of the compose window, and a busy cursor.
+// Returns a function, which ends the indication.
+function showArchiveProgress(win, folderName) {
+  if (!win || win.closed) {
+    return () => {};
+  }
+  let text = "";
+  try {
+    text = gExtension.localeData.localizeMessage("statusZippingFolder", [
+      folderName,
+    ]);
+  } catch (ex) {
+    console.error(ex);
+  }
+  const statusText = win.document.getElementById("statusText");
+  const progressMeter = win.document.getElementById("compose-progressmeter");
+  try {
+    busyWindows.set(win, (busyWindows.get(win) || 0) + 1);
+    if (statusText) {
+      statusText.textContent = text;
+    }
+    if (progressMeter) {
+      progressMeter.removeAttribute("value");
+      progressMeter.hidden = false;
+    }
+    win.setCursor("progress");
+  } catch (ex) {
+    console.error(ex);
+  }
+  return () => {
+    try {
+      const count = (busyWindows.get(win) || 1) - 1;
+      if (count > 0) {
+        busyWindows.set(win, count);
+        return;
+      }
+      busyWindows.delete(win);
+      if (win.closed) {
+        return;
+      }
+      win.setCursor("auto");
+      // Leave the status bar alone, if something else took it over.
+      if (statusText && statusText.textContent == text) {
+        statusText.textContent = "";
+        if (progressMeter) {
+          progressMeter.hidden = true;
+          progressMeter.value = 0;
+        }
+      }
+    } catch (ex) {
+      console.error(ex);
+    }
+  };
+}
 
 function withWindowsClipboard(callback) {
   const { ctypes } = ChromeUtils.importESModule(
@@ -314,24 +382,179 @@ function zipFolder(folder, zipFile) {
 // Folders cannot be attached, so they are packed into a zip archive, which is
 // kept in the temp directory until the application quits. Returns null for a
 // folder without files.
-async function createFolderArchive(folder, archiveFolderPath) {
+async function createFolderArchiveFile(folder, archiveFolderPath, win) {
   await IOUtils.makeDirectory(archiveFolderPath, { createAncestors: true });
   const zipFile = Cc["@mozilla.org/file/local;1"].createInstance(Ci.nsIFile);
   zipFile.initWithPath(
     PathUtils.join(archiveFolderPath, `${folder.leafName}.zip`)
   );
-  const fileCount = await zipFolder(folder, zipFile);
+  const endProgress = showArchiveProgress(win, folder.leafName);
+  let fileCount;
+  try {
+    // Let the window paint the progress indication first.
+    await new Promise(resolve =>
+      ChromeUtils.idleDispatch(resolve, { timeout: 50 })
+    );
+    fileCount = await zipFolder(folder, zipFile);
+  } finally {
+    endProgress();
+  }
   if (!fileCount) {
     zipFile.remove(false);
     return null;
   }
-  return File.createFromNsIFile(zipFile, { type: "application/zip" });
+  return zipFile;
+}
+
+async function createFolderArchive(folder, archiveFolderPath, win) {
+  const zipFile = await createFolderArchiveFile(
+    folder,
+    archiveFolderPath,
+    win
+  );
+  return zipFile
+    ? File.createFromNsIFile(zipFile, { type: "application/zip" })
+    : null;
+}
+
+// Returns the folders and the number of files of a drag-and-drop operation.
+function getDraggedEntries(dataTransfer) {
+  const folders = [];
+  let fileCount = 0;
+  if (!dataTransfer) {
+    return { folders, fileCount };
+  }
+  for (let i = 0; i < dataTransfer.mozItemCount; i++) {
+    if (!dataTransfer.mozTypesAt(i).contains(FILE_FLAVOR)) {
+      continue;
+    }
+    try {
+      const data = dataTransfer.mozGetDataAt(FILE_FLAVOR, i);
+      if (!(data instanceof Ci.nsIFile)) {
+        continue;
+      }
+      if (data.isDirectory()) {
+        folders.push(data);
+      } else if (data.isFile()) {
+        fileCount++;
+      }
+    } catch (ex) {
+      // Not accessible, ignore the entry.
+    }
+  }
+  return { folders, fileCount };
+}
+
+// Thunderbird ignores folders dropped onto the compose window. Attach each of
+// them as a zip archive, the dropped files are still handled by Thunderbird.
+async function attachDroppedFolders(win, folders) {
+  const archiveFolderPath = PathUtils.join(
+    getTempFolderPath(),
+    TEMP_ARCHIVE_FOLDER_NAME,
+    `${Date.now()}`
+  );
+  const attachments = [];
+  for (let i = 0; i < folders.length; i++) {
+    try {
+      const zipFile = await createFolderArchiveFile(
+        folders[i],
+        PathUtils.join(archiveFolderPath, `${i}`),
+        win
+      );
+      if (zipFile) {
+        attachments.push(win.FileToAttachment(zipFile));
+      }
+    } catch (ex) {
+      console.error(`ClipboardFiles: skipping "${folders[i].path}"`, ex);
+    }
+  }
+  if (attachments.length && !win.closed) {
+    await win.AddAttachments(attachments);
+  }
+}
+
+function installDropListeners(win) {
+  if (composeWindowListeners.has(win)) {
+    return;
+  }
+  const isFromOutside = () => {
+    // Drags started inside the compose window never carry folders.
+    try {
+      return !win.gDragService.getCurrentSession()?.sourceNode;
+    } catch (ex) {
+      return true;
+    }
+  };
+  const listeners = {
+    // Thunderbird only accepts a drag carrying at least one file, so a drag
+    // of folders alone has to be accepted here.
+    dragover(event) {
+      if (!isFromOutside()) {
+        return;
+      }
+      const { folders, fileCount } = getDraggedEntries(event.dataTransfer);
+      if (folders.length && !fileCount) {
+        event.preventDefault();
+        event.stopPropagation();
+        event.dataTransfer.dropEffect = "copy";
+      }
+    },
+    drop(event) {
+      if (!isFromOutside()) {
+        return;
+      }
+      const { folders, fileCount } = getDraggedEntries(event.dataTransfer);
+      if (!folders.length) {
+        return;
+      }
+      if (!fileCount) {
+        // Nothing left for Thunderbird or the editor to handle.
+        event.preventDefault();
+        event.stopPropagation();
+      }
+      attachDroppedFolders(win, folders).catch(console.error);
+    },
+  };
+  for (const [type, listener] of Object.entries(listeners)) {
+    win.addEventListener(type, listener, true);
+  }
+  composeWindowListeners.set(win, listeners);
+  win.addEventListener(
+    "unload",
+    () => composeWindowListeners.delete(win),
+    { once: true }
+  );
+}
+
+function removeDropListeners() {
+  for (const [win, listeners] of composeWindowListeners) {
+    for (const [type, listener] of Object.entries(listeners)) {
+      try {
+        win.removeEventListener(type, listener, true);
+      } catch (ex) {
+        // Window is gone.
+      }
+    }
+  }
+  composeWindowListeners.clear();
 }
 
 var ClipboardFiles = class extends ExtensionCommon.ExtensionAPI {
-  onStartup() {}
+  onStartup() {
+    gExtension = this.extension;
+    ExtensionSupport.registerWindowListener(this.windowListenerId, {
+      chromeURLs: [COMPOSE_WINDOW_URL],
+      onLoadWindow: installDropListeners,
+    });
+  }
+
+  get windowListenerId() {
+    return `${this.extension.id}-drop-folders`;
+  }
 
   onShutdown(isAppShutdown) {
+    ExtensionSupport.unregisterWindowListener(this.windowListenerId);
+    removeDropListeners();
     // Remove the files written for the clipboard.
     try {
       const folder = Cc["@mozilla.org/file/local;1"].createInstance(Ci.nsIFile);
@@ -347,9 +570,20 @@ var ClipboardFiles = class extends ExtensionCommon.ExtensionAPI {
   getAPI(context) {
     return {
       ClipboardFiles: {
-        async getFiles() {
+        async getFiles(tabId) {
           if (AppConstants.platform != "win") {
             return { files: [], pathCount: 0 };
+          }
+          gExtension = context.extension;
+          // The compose window, which shows the progress of packing folders.
+          let win = null;
+          try {
+            win =
+              tabId == null
+                ? Services.wm.getMostRecentWindow("msgcompose")
+                : context.extension.tabManager.get(tabId).nativeTab;
+          } catch (ex) {
+            console.error(ex);
           }
           const files = [];
           const paths = readWindowsClipboardFilePaths();
@@ -372,7 +606,8 @@ var ClipboardFiles = class extends ExtensionCommon.ExtensionAPI {
               if (nsFile.isDirectory()) {
                 const archive = await createFolderArchive(
                   nsFile,
-                  PathUtils.join(archiveFolderPath, `${i}`)
+                  PathUtils.join(archiveFolderPath, `${i}`),
+                  win
                 );
                 if (archive) {
                   files.push(archive);

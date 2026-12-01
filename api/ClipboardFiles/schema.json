@@ -7,7 +7,14 @@
         "type": "function",
         "async": true,
         "description": "Returns the file list currently on the system clipboard as { files, pathCount }: files holds a DOM File object for each file and a zip archive for each non-empty folder, pathCount is the number of entries of the list. The paste event only exposes the first file of such a list. Only implemented on Windows, returns an empty list on other platforms or if the clipboard holds no file list.",
-        "parameters": []
+        "parameters": [
+          {
+            "name": "tabId",
+            "type": "integer",
+            "optional": true,
+            "description": "The compose tab the files are pasted into. Its window shows a progress indication while folders are packed."
+          }
+        ]
       },
       {
         "name": "setFiles",

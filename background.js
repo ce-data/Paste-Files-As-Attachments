@@ -35,7 +35,7 @@ async function attachFiles(tabId, files) {
 // if there is no such list, so the caller falls back to the paste event data.
 async function attachClipboardFileList(tabId, eventFiles) {
     try {
-        let { files, pathCount } = await messenger.ClipboardFiles.getFiles();
+        let { files, pathCount } = await messenger.ClipboardFiles.getFiles(tabId);
         // Attachments copied from a displayed message and still on the
         // clipboard: attach the originals, which carry the original names.
         let copied = copiedAttachments.files;

@@ -21,5 +21,13 @@
   },
   "notificationCopyFailed": {
     "message": "Impossibile copiare gli allegati."
+  },
+  "statusZippingFolder": {
+    "message": "Compressione della cartella “$NAME$” in ZIP…",
+    "placeholders": {
+      "name": {
+        "content": "$1"
+      }
+    }
   }
 }

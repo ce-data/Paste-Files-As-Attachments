@@ -21,5 +21,13 @@
   },
   "notificationCopyFailed": {
     "message": "The attachments could not be copied."
+  },
+  "statusZippingFolder": {
+    "message": "Packing folder “$NAME$” as ZIP…",
+    "placeholders": {
+      "name": {
+        "content": "$1"
+      }
+    }
   }
 }
