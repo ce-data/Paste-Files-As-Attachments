@@ -8,3 +8,25 @@ This Add-on takes a different approach. Instead of accessing the clipboard direc
 
 [1]: https://addons.thunderbird.net/addon/attach-from-clipboard/  
 [2]: https://github.com/mganss/AttachFromClipboard/issues/22#issuecomment-2912962119
+
+## ce-data fork
+
+This fork (branch `ce-data`, add-on id `paste-files-as-attachments@ce-data.de`) adds:
+
+- **Pasting several files at once** ([#2][3], Windows only): the paste event only carries the first file of a
+  copied file list, so the Experiment API `ClipboardFiles` reads the complete list (`CF_HDROP`) from the Windows
+  clipboard. Folders in the list are skipped. With a single file or a pasted image the behaviour is unchanged.
+- **Copying attachments from a displayed message** ([#3][4]): context menu entry "Copy attachments" on an
+  attachment or the attachment bar, or the shortcut `Alt+Shift+C` (all attachments). Pasting into a message
+  being composed attaches them. On Windows the attachments are written to a temporary folder and put on the
+  system clipboard as a file list (`ClipboardFiles.setFiles()`), so they can also be pasted into Explorer or
+  other programs; the temporary files are removed on the next copy and when Thunderbird quits. On other
+  platforms the attachments are kept inside the add-on and a marker text on the clipboard tells the compose
+  window to use them.
+
+Build: `sh build.sh` writes `dist/paste-files-as-attachments-<version>.xpi`.
+Test: `python test/run_test.py <addon dir> <work dir>` starts a second Thunderbird with a throwaway profile and
+drives it over Marionette. It overwrites the system clipboard while running.
+
+[3]: https://github.com/thunderbird-community/Paste-Files-As-Attachments/issues/2
+[4]: https://github.com/thunderbird-community/Paste-Files-As-Attachments/issues/3

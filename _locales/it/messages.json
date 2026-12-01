@@ -1,0 +1,25 @@
+{
+  "menuCopyAttachments": {
+    "message": "Copia allegati"
+  },
+  "commandCopyAttachments": {
+    "message": "Copia allegati"
+  },
+  "notificationTitle": {
+    "message": "Paste Files as Attachments"
+  },
+  "notificationCopied": {
+    "message": "Allegati copiati: $COUNT$. Incollali in un nuovo messaggio con Ctrl+V.",
+    "placeholders": {
+      "count": {
+        "content": "$1"
+      }
+    }
+  },
+  "notificationNoAttachments": {
+    "message": "Questo messaggio non ha allegati da copiare."
+  },
+  "notificationCopyFailed": {
+    "message": "Impossibile copiare gli allegati."
+  }
+}
