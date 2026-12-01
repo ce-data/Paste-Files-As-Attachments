@@ -24,8 +24,13 @@ const GMEM_MOVEABLE = 0x0002;
 const GMEM_ZEROINIT = 0x0040;
 const DROPFILES_HEADER_SIZE = 20;
 const DROPEFFECT_COPY = 1;
-// Folder in the temp directory holding the files put on the clipboard.
-const TEMP_FOLDER_NAME = "paste-files-as-attachments-clipboard";
+// Folder in the temp directory holding the files put on the clipboard and the
+// archives created from pasted folders.
+const TEMP_FOLDER_NAME = "paste-files-as-attachments";
+const TEMP_CLIPBOARD_FOLDER_NAME = "clipboard";
+const TEMP_ARCHIVE_FOLDER_NAME = "archives";
+// PR_RDWR | PR_CREATE_FILE | PR_TRUNCATE
+const ZIP_OPEN_FLAGS = 0x04 | 0x08 | 0x20;
 
 function withWindowsClipboard(callback) {
   const { ctypes } = ChromeUtils.importESModule(
@@ -255,6 +260,74 @@ function makeUniqueFileName(name, usedNames) {
   return candidate;
 }
 
+// Packs the given folder (including the folder itself as the root entry) into
+// the given zip file. Resolves to the number of files added.
+function zipFolder(folder, zipFile) {
+  const zipWriter = Cc["@mozilla.org/zipwriter;1"].createInstance(
+    Ci.nsIZipWriter
+  );
+  zipWriter.open(zipFile, ZIP_OPEN_FLAGS);
+  let fileCount = 0;
+  const addFolder = (current, prefix) => {
+    zipWriter.addEntryDirectory(prefix, current.lastModifiedTime * 1000, true);
+    for (const entry of current.directoryEntries) {
+      if (entry.isSymlink()) {
+        continue;
+      }
+      if (entry.isDirectory()) {
+        addFolder(entry, `${prefix}${entry.leafName}/`);
+      } else if (entry.isFile()) {
+        zipWriter.addEntryFile(
+          `${prefix}${entry.leafName}`,
+          Ci.nsIZipWriter.COMPRESSION_DEFAULT,
+          entry,
+          true
+        );
+        fileCount++;
+      }
+    }
+  };
+  try {
+    addFolder(folder, `${folder.leafName}/`);
+  } catch (ex) {
+    zipWriter.close();
+    throw ex;
+  }
+  return new Promise((resolve, reject) => {
+    zipWriter.processQueue(
+      {
+        onStartRequest() {},
+        onStopRequest(request, status) {
+          zipWriter.close();
+          if (status == 0) {
+            resolve(fileCount);
+          } else {
+            reject(new Error(`Creating the archive failed: ${status}`));
+          }
+        },
+      },
+      null
+    );
+  });
+}
+
+// Folders cannot be attached, so they are packed into a zip archive, which is
+// kept in the temp directory until the application quits. Returns null for a
+// folder without files.
+async function createFolderArchive(folder, archiveFolderPath) {
+  await IOUtils.makeDirectory(archiveFolderPath, { createAncestors: true });
+  const zipFile = Cc["@mozilla.org/file/local;1"].createInstance(Ci.nsIFile);
+  zipFile.initWithPath(
+    PathUtils.join(archiveFolderPath, `${folder.leafName}.zip`)
+  );
+  const fileCount = await zipFolder(folder, zipFile);
+  if (!fileCount) {
+    zipFile.remove(false);
+    return null;
+  }
+  return File.createFromNsIFile(zipFile, { type: "application/zip" });
+}
+
 var ClipboardFiles = class extends ExtensionCommon.ExtensionAPI {
   onStartup() {}
 
@@ -276,17 +349,34 @@ var ClipboardFiles = class extends ExtensionCommon.ExtensionAPI {
       ClipboardFiles: {
         async getFiles() {
           if (AppConstants.platform != "win") {
-            return [];
+            return { files: [], pathCount: 0 };
           }
           const files = [];
-          for (const path of readWindowsClipboardFilePaths()) {
+          const paths = readWindowsClipboardFilePaths();
+          // Each paste gets its own folder for archives of pasted folders.
+          const archiveFolderPath = PathUtils.join(
+            getTempFolderPath(),
+            TEMP_ARCHIVE_FOLDER_NAME,
+            `${Date.now()}`
+          );
+          for (let i = 0; i < paths.length; i++) {
+            const path = paths[i];
             try {
               const nsFile = Cc["@mozilla.org/file/local;1"].createInstance(
                 Ci.nsIFile
               );
               nsFile.initWithPath(path);
-              // Folders cannot be attached.
-              if (!nsFile.exists() || nsFile.isDirectory()) {
+              if (!nsFile.exists()) {
+                continue;
+              }
+              if (nsFile.isDirectory()) {
+                const archive = await createFolderArchive(
+                  nsFile,
+                  PathUtils.join(archiveFolderPath, `${i}`)
+                );
+                if (archive) {
+                  files.push(archive);
+                }
                 continue;
               }
               files.push(await File.createFromNsIFile(nsFile));
@@ -294,7 +384,7 @@ var ClipboardFiles = class extends ExtensionCommon.ExtensionAPI {
               console.error(`ClipboardFiles: skipping "${path}"`, ex);
             }
           }
-          return files;
+          return { files, pathCount: paths.length };
         },
 
         async setFiles(files) {
@@ -303,7 +393,10 @@ var ClipboardFiles = class extends ExtensionCommon.ExtensionAPI {
           }
           // The clipboard only holds paths, so the files have to exist on
           // disk. Each call gets its own folder, older ones are removed.
-          const parent = getTempFolderPath();
+          const parent = PathUtils.join(
+            getTempFolderPath(),
+            TEMP_CLIPBOARD_FOLDER_NAME
+          );
           await IOUtils.remove(parent, {
             recursive: true,
             ignoreAbsent: true,

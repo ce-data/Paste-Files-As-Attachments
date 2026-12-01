@@ -15,7 +15,10 @@ This fork (branch `ce-data`, add-on id `paste-files-as-attachments@ce-data.de`) 
 
 - **Pasting several files at once** ([#2][3], Windows only): the paste event only carries the first file of a
   copied file list, so the Experiment API `ClipboardFiles` reads the complete list (`CF_HDROP`) from the Windows
-  clipboard. Folders in the list are skipped. With a single file or a pasted image the behaviour is unchanged.
+  clipboard. With a single file or a pasted image the behaviour is unchanged.
+- **Pasting folders** (Windows only): a copied folder is attached as one zip archive `<folder>.zip`, which
+  keeps its sub-folders. Empty folders are ignored. The archives are kept in the temp directory until
+  Thunderbird quits.
 - **Copying attachments from a displayed message** ([#3][4]): context menu entry "Copy attachments" on an
   attachment or the attachment bar, or the shortcut `Alt+Shift+C` (all attachments). Pasting into a message
   being composed attaches them. On Windows the attachments are written to a temporary folder and put on the

@@ -33,9 +33,9 @@ async function attachFiles(tabId, files) {
 // The paste event only carries the first file of a pasted file list. Ask the
 // system clipboard for the complete list and attach all files. Returns false,
 // if there is no such list, so the caller falls back to the paste event data.
-async function attachClipboardFileList(tabId) {
+async function attachClipboardFileList(tabId, eventFiles) {
     try {
-        let files = await messenger.ClipboardFiles.getFiles();
+        let { files, pathCount } = await messenger.ClipboardFiles.getFiles();
         // Attachments copied from a displayed message and still on the
         // clipboard: attach the originals, which carry the original names.
         let copied = copiedAttachments.files;
@@ -47,7 +47,20 @@ async function attachClipboardFileList(tabId) {
             await attachFiles(tabId, copied);
             return true;
         }
-        if (files.length < 2) {
+        if (!files.length) {
+            // A file list without anything attachable (an empty folder) is
+            // done, the paste event would carry the folder as an empty file.
+            return pathCount > 0;
+        }
+        // A single file, which is the one carried by the paste event, is
+        // handled by the compose script (attach or embed for images). A
+        // single pasted folder arrives here as an archive instead.
+        if (
+            files.length == 1 &&
+            eventFiles.length == 1 &&
+            files[0].name == eventFiles[0].name &&
+            files[0].size == eventFiles[0].size
+        ) {
             return false;
         }
         await attachFiles(tabId, files);
@@ -77,23 +90,56 @@ function notify(messageName, substitutions) {
     });
 }
 
-async function getDisplayedMessage(tabId) {
-    let displayed = await messenger.messageDisplay.getDisplayedMessages(tabId);
-    // Older versions return an array, newer versions a MessageList.
-    let messages = Array.isArray(displayed) ? displayed : displayed.messages;
-    return messages.length == 1 ? messages[0] : null;
+async function getDisplayedMessageOfTab(tabId) {
+    try {
+        let displayed = await messenger.messageDisplay.getDisplayedMessages(tabId);
+        // Older versions return an array, newer versions a MessageList.
+        let messages = Array.isArray(displayed) ? displayed : displayed.messages;
+        return messages.length == 1 ? messages[0] : null;
+    } catch (ex) {
+        // Not a tab displaying messages.
+        return null;
+    }
+}
+
+// Returns the message displayed in the given tab. A click in the context menu
+// of an attachment reports the embedded message pane instead of the tab the
+// user is looking at, which has no displayed message, so fall back to the
+// active tab of its window.
+async function getDisplayedMessage(tab) {
+    let message = await getDisplayedMessageOfTab(tab.id);
+    if (message) {
+        return message;
+    }
+    let queries = [{ active: true, lastFocusedWindow: true }];
+    if (tab.windowId !== undefined) {
+        queries.unshift({ active: true, windowId: tab.windowId });
+    }
+    for (let query of queries) {
+        try {
+            for (let activeTab of await messenger.tabs.query(query)) {
+                message = await getDisplayedMessageOfTab(activeTab.id);
+                if (message) {
+                    return message;
+                }
+            }
+        } catch (ex) {
+            console.error(ex);
+        }
+    }
+    return null;
 }
 
 // Copy the given attachments (or all attachments) of the message displayed in
 // the given tab, so they can be pasted into a message being composed.
 async function copyAttachments(tab, attachments) {
-    let message;
-    try {
-        message = await getDisplayedMessage(tab.id);
-    } catch (ex) {
-        // Not a tab displaying messages.
-    }
+    let message = await getDisplayedMessage(tab);
     if (!message) {
+        // Stay silent for the shortcut being used somewhere else.
+        if (attachments) {
+            console.error("Copy attachments: no displayed message found for tab", tab);
+            await notify("notificationCopyFailed");
+        }
         return;
     }
 
@@ -139,7 +185,7 @@ messenger.runtime.onMessage.addListener((info, sender, sendResponse) => {
         case "addAttachment":
             return browser.compose.addAttachment(sender.tab.id, { file: info.file });
         case "attachClipboardFileList":
-            return attachClipboardFileList(sender.tab.id);
+            return attachClipboardFileList(sender.tab.id, info.eventFiles || []);
         case "pasteCopiedAttachments":
             return pasteCopiedAttachments(sender.tab.id, info.marker);
         default:

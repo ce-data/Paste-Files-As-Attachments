@@ -8,6 +8,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import zipfile
 from email.message import EmailMessage
@@ -80,6 +81,18 @@ def shell_paste(target):
     ps("$f = (New-Object -ComObject Shell.Application).Namespace('" + target + "').Self; $f.InvokeVerb('paste'); Start-Sleep -Seconds 4")
     time.sleep(3)
     return sorted(f"{n}|{os.path.getsize(os.path.join(target, n))}" for n in os.listdir(target))
+
+
+def zip_entries(archives_dir):
+    """Entries of the newest archive created for a pasted folder."""
+    found = []
+    for root, _, files in os.walk(archives_dir):
+        found += [os.path.join(root, f) for f in files if f.endswith(".zip")]
+    if not found:
+        return []
+    newest = max(found, key=os.path.getmtime)
+    with zipfile.ZipFile(newest) as zf:
+        return [os.path.basename(newest)] + [f"{i.filename}|{i.file_size}" for i in zf.infolist()]
 
 
 def build_profile(work):
@@ -232,12 +245,70 @@ const [subject, resolve] = arguments;
 })().catch(e => resolve({ error: String(e) + "\n" + e.stack }));
 """
 
+MENU_COPY = r"""
+const [subject, onlyFirst, resolve] = arguments;
+(async () => {
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+  const win = Services.wm.getMostRecentWindow("mail:3pane");
+  const about3Pane = win.document.getElementById("tabmail").currentAbout3Pane;
+  let row = -1;
+  for (let i = 0; i < about3Pane.gDBView.rowCount; i++) {
+    if (about3Pane.gDBView.getMsgHdrAt(i).mime2DecodedSubject == subject) { row = i; }
+  }
+  about3Pane.threadTree.selectedIndex = row;
+  const msgWin = about3Pane.messageBrowser.contentWindow;
+  for (let i = 0; i < 100 && !(msgWin.gMessage && msgWin.gMessage.mime2DecodedSubject == subject); i++) { await sleep(100); }
+  await sleep(2000);
+  const doc = msgWin.document;
+  msgWin.toggleAttachmentList(true);
+  await sleep(500);
+  const list = doc.getElementById("attachmentList");
+  let popup, anchor;
+  if (onlyFirst) {
+    list.selectedIndex = 0;
+    anchor = list.getItemAtIndex(0);
+    popup = doc.getElementById("attachmentItemContext");
+  } else {
+    anchor = doc.getElementById("attachmentView");
+    popup = doc.getElementById("attachmentListContext");
+  }
+  const shown = new Promise(r => popup.addEventListener("popupshown", r, { once: true }));
+  // A real context menu event, so the popup gets its trigger node.
+  const rect = anchor.getBoundingClientRect();
+  if (onlyFirst) {
+    anchor.dispatchEvent(new msgWin.MouseEvent("contextmenu", {
+      bubbles: true, cancelable: true, view: msgWin, button: 2,
+      clientX: rect.left + 5, clientY: rect.top + 5,
+      screenX: msgWin.mozInnerScreenX + rect.left + 5, screenY: msgWin.mozInnerScreenY + rect.top + 5,
+    }));
+  } else {
+    popup.openPopup(anchor, "after_start", 0, 0, true);
+  }
+  await Promise.race([shown, sleep(5000)]);
+  await sleep(500);
+  const stateBefore = popup.state;
+  const labels = [...popup.children].map(c => c.getAttribute("label") || c.localName);
+  const item = [...popup.querySelectorAll("menuitem")].find(c => /Copy attachments|Anh.nge kopieren/.test(c.getAttribute("label") || ""));
+  if (!item) { popup.hidePopup(); resolve({ error: "menu item not found", state: stateBefore, labels }); return; }
+  popup.activateItem(item);
+  await sleep(4000);
+  resolve({ state: stateBefore, labels: labels.filter(l => l != "menuseparator") });
+})().catch(e => resolve({ error: String(e) + "\n" + e.stack }));
+"""
+
 CONSOLE_ERRORS = r"""
 const [resolve] = arguments;
 const msgs = Services.console.getMessageArray()
   .map(m => String(m.message || m))
-  .filter(t => /paste-files|ClipboardFiles|moz-extension/i.test(t));
-resolve(msgs.slice(-20));
+  .filter(t => /paste-files|ClipboardFiles|moz-extension|background\.js|implementation\.js/i.test(t));
+let api = [];
+try {
+  const storage = Cc["@mozilla.org/consoleAPI-storage;1"].getService(Ci.nsIConsoleAPIStorage);
+  api = storage.getEvents().filter(e => e.level == "error" || e.level == "warn")
+    .map(e => e.level + " " + e.filename + ":" + e.lineNumber + " " + e.arguments.map(a => { try { return String(a && a.message ? a.message + " @" + a.fileName + ":" + a.lineNumber : a); } catch (ex) { return "?"; } }).join(" | "))
+    .filter(t => /moz-extension|ClipboardFiles|implementation/.test(t));
+} catch (ex) { api = ["storage error " + ex]; }
+resolve({ msgs: msgs.slice(-20), api: api.slice(-20) });
 """
 
 
@@ -249,7 +320,12 @@ def main():
 
     files_dir = os.path.join(work, "clipfiles")
     shutil.rmtree(files_dir, ignore_errors=True)
-    os.makedirs(os.path.join(files_dir, "a folder"))
+    os.makedirs(os.path.join(files_dir, "a folder", "sub folder"))
+    os.makedirs(os.path.join(files_dir, "empty folder"))
+    with open(os.path.join(files_dir, "a folder", "inner one.txt"), "wb") as fh:
+        fh.write(b"inner one")
+    with open(os.path.join(files_dir, "a folder", "sub folder", "inner two äöü.txt"), "wb") as fh:
+        fh.write(b"inner two")
     clip_files = []
     for name in ("file one.txt", "zweite Datei äöü.pdf", "third.docx", "picture.png"):
         path = os.path.join(files_dir, name)
@@ -273,6 +349,13 @@ def main():
         ps(f"Set-Clipboard -LiteralPath {paths}")
         results["multi_file_paste"] = m.run(OPEN_COMPOSE_AND_PASTE)
 
+        # Test 1b: a folder alone is attached as a zip archive, an empty folder is ignored.
+        ps("Set-Clipboard -LiteralPath '" + os.path.join(files_dir, "a folder") + "'")
+        results["folder_paste"] = m.run(OPEN_COMPOSE_AND_PASTE)
+        results["folder_zip_entries"] = zip_entries(os.path.join(tempfile.gettempdir(), "paste-files-as-attachments", "archives"))
+        ps("Set-Clipboard -LiteralPath '" + os.path.join(files_dir, "empty folder") + "'")
+        results["empty_folder_paste"] = m.run(OPEN_COMPOSE_AND_PASTE)
+
         # Test 2: a single file.
         ps("Set-Clipboard -LiteralPath '" + clip_files[0] + "'")
         results["single_file_paste"] = m.run(OPEN_COMPOSE_AND_PASTE)
@@ -293,6 +376,14 @@ def main():
         results["copy_single_image"] = m.run(SHOW_MESSAGE_AND_COPY, ["ZZ Entropy Test mail with one image"])
         results["clipboard_files_single_image"] = file_drop_list()
         results["paste_single_image"] = m.run(OPEN_COMPOSE_AND_PASTE)
+
+        # Test 3d: copy through the context menu, one attachment and all attachments.
+        ps("Set-Clipboard -Value 'ZZ before menu copy'")
+        results["menu_copy_one"] = m.run(MENU_COPY, ["ZZ Entropy Test mail with attachments", True])
+        results["clipboard_files_menu_one"] = file_drop_list()
+        ps("Set-Clipboard -Value 'ZZ before menu copy'")
+        results["menu_copy_all"] = m.run(MENU_COPY, ["ZZ Entropy Test mail with attachments", False])
+        results["clipboard_files_menu_all"] = file_drop_list()
 
         # Test 4: plain text on the clipboard still pastes as text.
         ps("Set-Clipboard -Value 'ZZ plain text'")
