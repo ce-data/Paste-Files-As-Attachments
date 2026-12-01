@@ -33,6 +33,23 @@
           }
         ]
       }
+    ],
+    "events": [
+      {
+        "name": "onCopyRequested",
+        "type": "function",
+        "description": "Fired when the copy shortcut (Ctrl+C, Cmd+C on macOS) is pressed in the attachment list of a displayed message, while attachments are selected.",
+        "parameters": [
+          {
+            "name": "partNames",
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The part names of the selected attachments."
+          }
+        ]
+      }
     ]
   }
 ]

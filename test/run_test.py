@@ -370,6 +370,35 @@ const [subject, onlyFirst, resolve] = arguments;
 })().catch(e => resolve({ error: String(e) + "\n" + e.stack }));
 """
 
+KEY_COPY = r"""
+const [subject, selectAll, resolve] = arguments;
+(async () => {
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+  const win = Services.wm.getMostRecentWindow("mail:3pane");
+  const about3Pane = win.document.getElementById("tabmail").currentAbout3Pane;
+  let row = -1;
+  for (let i = 0; i < about3Pane.gDBView.rowCount; i++) {
+    if (about3Pane.gDBView.getMsgHdrAt(i).mime2DecodedSubject == subject) { row = i; }
+  }
+  about3Pane.threadTree.selectedIndex = row;
+  const msgWin = about3Pane.messageBrowser.contentWindow;
+  for (let i = 0; i < 100 && !(msgWin.gMessage && msgWin.gMessage.mime2DecodedSubject == subject); i++) { await sleep(100); }
+  await sleep(2000);
+  msgWin.toggleAttachmentList(true);
+  await sleep(500);
+  const list = msgWin.document.getElementById("attachmentList");
+  list.focus();
+  if (selectAll) { list.selectAll(); } else { list.selectedIndex = 1; }
+  const target = list.selectedItems[0];
+  const event = new msgWin.KeyboardEvent("keydown", {
+    key: "c", code: "KeyC", ctrlKey: true, bubbles: true, cancelable: true, composed: true, view: msgWin,
+  });
+  const handled = !target.dispatchEvent(event);
+  await sleep(4000);
+  resolve({ handled, selected: list.selectedItems.length });
+})().catch(e => resolve({ error: String(e) + "\n" + e.stack }));
+"""
+
 CONSOLE_ERRORS = r"""
 const [resolve] = arguments;
 const msgs = Services.console.getMessageArray()
@@ -467,6 +496,14 @@ def main():
         ps("Set-Clipboard -Value 'ZZ before menu copy'")
         results["menu_copy_all"] = m.run(MENU_COPY, ["ZZ Entropy Test mail with attachments", False])
         results["clipboard_files_menu_all"] = file_drop_list()
+
+        # Test 3e: Ctrl+C in the attachment list copies the selected attachments.
+        ps("Set-Clipboard -Value 'ZZ before key copy'")
+        results["key_copy_one"] = m.run(KEY_COPY, ["ZZ Entropy Test mail with attachments", False])
+        results["clipboard_files_key_one"] = file_drop_list()
+        ps("Set-Clipboard -Value 'ZZ before key copy'")
+        results["key_copy_all"] = m.run(KEY_COPY, ["ZZ Entropy Test mail with attachments", True])
+        results["clipboard_files_key_all"] = file_drop_list()
 
         # Test 4: plain text on the clipboard still pastes as text.
         ps("Set-Clipboard -Value 'ZZ plain text'")

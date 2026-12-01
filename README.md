@@ -19,6 +19,8 @@ This fork (branch `ce-data`, add-on id `paste-files-as-attachments@ce-data.de`) 
 - **Pasting folders** (Windows only): a copied folder is attached as one zip archive `<folder>.zip`, which
   keeps its sub-folders. Empty folders are ignored. The archives are kept in the temp directory until
   Thunderbird quits.
+- **Ctrl+C on attachments**: with the attachment list of a displayed message focused, `Ctrl+C` copies the
+  selected attachments (`Ctrl+A` selects all of them, which Thunderbird does itself).
 - **Dropping folders**: a folder dragged onto the compose window is attached as a zip archive as well
   (Thunderbird itself ignores dropped folders). Files dropped together with it are attached as usual.
 - While a folder is packed, the status bar of the compose window shows a text and a progress bar, and

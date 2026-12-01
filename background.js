@@ -218,6 +218,14 @@ messenger.commands.onCommand.addListener(async (command, tab) => {
     }
 });
 
+// Ctrl+C pressed on the selected attachments of a displayed message.
+messenger.ClipboardFiles.onCopyRequested.addListener(async partNames => {
+    let [tab] = await messenger.tabs.query({ active: true, lastFocusedWindow: true });
+    if (tab) {
+        copyAttachments(tab, partNames.map(partName => ({ partName })));
+    }
+});
+
 // Load compose script into all open compose windows.
 messenger.tabs.query({ type: "messageCompose" }).then(async composeTabs => {
     for (let composeTab of composeTabs) {

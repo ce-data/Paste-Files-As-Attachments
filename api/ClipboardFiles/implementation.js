@@ -37,6 +37,17 @@ const ZIP_OPEN_FLAGS = 0x04 | 0x08 | 0x20;
 const COMPOSE_WINDOW_URL =
   "chrome://messenger/content/messengercompose/messengercompose.xhtml";
 const FILE_FLAVOR = "application/x-moz-file";
+// Windows displaying messages: the main window and the standalone message
+// window. The message itself is shown in a nested about:message document.
+const MESSAGE_WINDOW_URLS = [
+  "chrome://messenger/content/messenger.xhtml",
+  "chrome://messenger/content/messageWindow.xhtml",
+];
+const MESSAGE_DOCUMENT_URL = "about:message";
+// Windows with the copy key listener installed, and their listener.
+const messageWindowListeners = new Map();
+// Listeners of the onCopyRequested event.
+const copyRequestListeners = new Set();
 // Compose windows with the drop listeners installed, and their listeners.
 const composeWindowListeners = new Map();
 // Number of running archive operations per compose window.
@@ -526,6 +537,67 @@ function installDropListeners(win) {
   );
 }
 
+// Thunderbird has no copy command for the attachment list of a displayed
+// message. Report Ctrl+C (Cmd+C on macOS) pressed there, together with the
+// selected attachments, so the background script can copy them.
+function installCopyKeyListener(win) {
+  if (messageWindowListeners.has(win)) {
+    return;
+  }
+  const listener = event => {
+    const accelKey =
+      AppConstants.platform == "macosx" ? event.metaKey : event.ctrlKey;
+    if (
+      !accelKey ||
+      event.altKey ||
+      event.shiftKey ||
+      event.key.toLowerCase() != "c" ||
+      !copyRequestListeners.size
+    ) {
+      return;
+    }
+    const target = event.composedTarget || event.target;
+    if (target?.ownerDocument?.URL != MESSAGE_DOCUMENT_URL) {
+      return;
+    }
+    const list = target.closest?.("#attachmentList");
+    if (!list) {
+      return;
+    }
+    // In the order of the list, not in the order of selecting.
+    const partNames = [...list.selectedItems]
+      .sort((a, b) => list.getIndexOfItem(a) - list.getIndexOfItem(b))
+      .map(item => item.attachment?.partID)
+      .filter(Boolean);
+    if (!partNames.length) {
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    for (const fire of copyRequestListeners) {
+      fire.async(partNames);
+    }
+  };
+  win.addEventListener("keydown", listener, true);
+  messageWindowListeners.set(win, listener);
+  win.addEventListener(
+    "unload",
+    () => messageWindowListeners.delete(win),
+    { once: true }
+  );
+}
+
+function removeCopyKeyListeners() {
+  for (const [win, listener] of messageWindowListeners) {
+    try {
+      win.removeEventListener("keydown", listener, true);
+    } catch (ex) {
+      // Window is gone.
+    }
+  }
+  messageWindowListeners.clear();
+}
+
 function removeDropListeners() {
   for (const [win, listeners] of composeWindowListeners) {
     for (const [type, listener] of Object.entries(listeners)) {
@@ -546,6 +618,14 @@ var ClipboardFiles = class extends ExtensionCommon.ExtensionAPI {
       chromeURLs: [COMPOSE_WINDOW_URL],
       onLoadWindow: installDropListeners,
     });
+    ExtensionSupport.registerWindowListener(this.copyKeyListenerId, {
+      chromeURLs: MESSAGE_WINDOW_URLS,
+      onLoadWindow: installCopyKeyListener,
+    });
+  }
+
+  get copyKeyListenerId() {
+    return `${this.extension.id}-copy-key`;
   }
 
   get windowListenerId() {
@@ -555,6 +635,8 @@ var ClipboardFiles = class extends ExtensionCommon.ExtensionAPI {
   onShutdown(isAppShutdown) {
     ExtensionSupport.unregisterWindowListener(this.windowListenerId);
     removeDropListeners();
+    ExtensionSupport.unregisterWindowListener(this.copyKeyListenerId);
+    removeCopyKeyListeners();
     // Remove the files written for the clipboard.
     try {
       const folder = Cc["@mozilla.org/file/local;1"].createInstance(Ci.nsIFile);
@@ -570,6 +652,15 @@ var ClipboardFiles = class extends ExtensionCommon.ExtensionAPI {
   getAPI(context) {
     return {
       ClipboardFiles: {
+        onCopyRequested: new ExtensionCommon.EventManager({
+          context,
+          name: "ClipboardFiles.onCopyRequested",
+          register: fire => {
+            copyRequestListeners.add(fire);
+            return () => copyRequestListeners.delete(fire);
+          },
+        }).api(),
+
         async getFiles(tabId) {
           if (AppConstants.platform != "win") {
             return { files: [], pathCount: 0 };
